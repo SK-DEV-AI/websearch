@@ -725,12 +725,31 @@ class CDPPage:
         png/jpeg/gif are rejected everywhere. For text-only fetches pair
         with ``set_blocked_resources`` to keep image *bytes* off the
         wire too. Call before ``goto()``.
+
+        Optional, never load-bearing: a light engine (moli, Lightpanda) does
+        not implement this method at all, and the previous version raised
+        -32601 out of a page-setup path that no caller wrapped, so the whole
+        tab was closed over a RAM optimisation. The answer is cached per
+        browser connection, so an unsupported engine pays one failed call per
+        session and none after that.
         """
-        await self._session.send(
-            "Emulation.setDisabledImageTypes",
-            {"imageTypes": ["avif", "webp"]},
-            session_id=self._session_id,
-        )
+        if getattr(self, "_images_disabled_unsupported", False):
+            return False
+        try:
+            await self._session.send(
+                "Emulation.setDisabledImageTypes",
+                {"imageTypes": ["avif", "webp"]},
+                session_id=self._session_id,
+            )
+            self._images_disabled_unsupported = False
+            return True
+        except Exception as e:  # noqa: BLE001
+            # -32601 method not found / -32602 bad enum: not a failure, just an
+            # engine that cannot save this RAM. Callers keep working.
+            logger.info("cdp: Emulation.setDisabledImageTypes unavailable (%s); "
+                        "image decoding stays on for this session", e)
+            self._images_disabled_unsupported = True
+            return False
 
     # ── Security & behavior ──────────────────────────────────────
 

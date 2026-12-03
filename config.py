@@ -98,6 +98,26 @@ def _clamp_int(raw: Any, lo: int, hi: int, default: int) -> int:
         return default
 
 
+# ── light engine (moli) ──────────────────────────────────────────
+# The ladder is httpx+trafilatura -> moli -> Chromium over CDP. moli is a
+# one-shot browser process: it runs the page's JavaScript, prints the rendered
+# HTML, and exits, so it costs ~2 s and ~100 MiB per call instead of a
+# persistent browser with 87-95 MiB per retained tab. It is used only when the
+# cheap read produced a JavaScript shell, and never for bot walls, which stay
+# on real Chromium (see exec/research-2026-11-29/DECISION.md for the numbers).
+#   auto  - use it when a binary is present and the page needs rendering
+#   off   - never run it
+#   always- render every non-raw fetch through it (testing / stubborn sites)
+MOLI_MODE = os.environ.get("WEBSEARCH_MOLI", "auto").strip().lower() or "auto"
+MOLI_BIN = os.environ.get("WEBSEARCH_MOLI_BIN", "").strip()
+MOLI_TIMEOUT = _clamp_int(os.environ.get("WEBSEARCH_MOLI_TIMEOUT"), 5, 120, 30)
+# 7 GiB box: four concurrent renders is ~400 MiB and leaves the rest alone.
+MOLI_CONCURRENCY = _clamp_int(os.environ.get("WEBSEARCH_MOLI_CONCURRENCY"), 1, 16, 4)
+# Rendered HTML from a heavy SPA can be large; the cap is a bomb guard, not a
+# quality setting. Beyond it the fetch reports moli_skipped and stays on httpx.
+MOLI_MAX_BYTES = _clamp_int(os.environ.get("WEBSEARCH_MOLI_MAX_BYTES"), 1_000_000, 32_000_000, 8_000_000)
+
+
 # ── search effort defaults ───────────────────────────────────────
 # depth is how much work a search does: 1 = snippets only, 2+ = fetch the top
 # pages and score the full text. The right default depends on whether a model

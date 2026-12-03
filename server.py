@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from typing import Any
 
 logger = logging.getLogger("websearch")
@@ -34,6 +35,7 @@ from ghost_state import CHALLENGE, CONTENT_OK, classify, ghost
 from fetch import fetch_url, scrapling_stealthy_fetch, _is_junk_title
 from pdf_extract import extract_pdf
 from screenshot import cdpa11y_snapshot
+from security import SecurityError, validate_url as _validate_url
 from wikipedia import (search_wikipedia, fetch_wikipedia_summary, fetch_wikipedia_summary_rest,
                        fetch_wikipedia_categories, fetch_wikipedia_links, fetch_wikipedia_extlinks,
                        fetch_wikipedia_pageviews, fetch_wikipedia_revisions,
@@ -155,6 +157,9 @@ _ANNOTATIONS = {
     "extract": _READ,
     "pdf_extract": _READ,
     "screenshot": _READ,
+    # Renders a page and writes one file of our own choosing (a cached PNG/PDF),
+    # so it is a local write, not a web-side effect.
+    "page_image": _WRITE,
     "download": _WRITE,
     "browser_session": _STATEFUL,
     "browser_action": _ACT,
@@ -241,6 +246,7 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                     "mineru": {"type": "boolean", "default": False, "description": "Opt-in MinerU-HTML SLM re-extraction for low-quality pages (heavy, CPU, seconds per page)"},
                     "include_metadata": {"type": "boolean", "default": False, "description": "Opt-in: include the full machine-readable metadata (RDFa/JSON-LD/microdata/OpenGraph) in metadata. Off by default because it can be ~10x the article text; when off, metadata keeps a small useful subset (title + OG basics) and metadata_omitted reports the withheld keys and approximate size."},
                     "cookies": {"type": "array", "items": {"type": "object"}, "description": "Optional cookies injected into the request: [{name, value, domain?, path?}] (e.g. session cookie for a page behind login)"},
+                    "use_session": {"type": "boolean", "default": False, "description": "Borrow the cookies from the user's running browser for this URL's domain, so a page behind their login can be read without driving the browser. Export is cached briefly (WEBSEARCH_SESSION_TTL); an expired or empty session is reported as session.unavailable, never as a silent anonymous fetch. Cookie values are never returned."},
                     "use_model": {"type": "boolean", "default": False, "description": "Allow model calls for this request. OFF by default: fetch returns the page text it actually extracted. Needed for distill=true."},
                     "model": {"type": "string", "enum": ["", "local", "proxy", "groq"], "description": "Which lane distils this page: local, proxy or groq. Omit for the configured order with fall-through."},
                     "distill": {"type": "boolean", "default": False, "description": "Compress the page with the in-tool model before returning it, to save your context. Requires use_model=true (passing distill=true also enables it). Never silent - the result carries distill.distilled, raw_chars, the serving provider and how_to_get_raw, and the untouched text is one call away with distill=false. Skipped automatically below the size threshold, where it would cost more than it saves."},
@@ -256,6 +262,14 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 "verbose": {"type": "boolean", "default": False, "description": "Show all ARIA roles (not just interactive)"},
                 "start_line": {"type": "integer", "description": "1-based start line for snapshot text range"},
                 "end_line": {"type": "integer", "description": "1-based end line (inclusive) for snapshot text range"}},
+                "required": ["url"]}),
+         Tool(name="page_image",
+            description="Render a page to a PNG or PDF file without needing a running browser (uses the light engine; run doctor() to check lane 'light_engine'). Returns the file path so you can open or attach it. Cheaper and faster than driving a browser for a picture: ~1.5-3 s and a process that exits. For interactive pages (login, click-through) use browser_action(action='screenshot') instead. e.g. page_image(url='https://example.com', format='png')",
+            input_schema={"type": "object", "properties": {
+                "url": {"type": "string", "description": "Page to render. SSRF-validated."},
+                "format": {"type": "string", "enum": ["png","pdf"], "default": "png", "description": "png = image of the page, pdf = paginated document with CSS backgrounds"},
+                "full_page": {"type": "boolean", "default": True, "description": "format=png: capture the whole document, not just the viewport"},
+                "out": {"type": "string", "description": "Optional absolute path to write to. Default: a file under ~/.cache/websearch/shots (or the system temp dir if that is not writable)."}},
                 "required": ["url"]}),
          Tool(name="browser_action",
             description="Drive a real browser page (needs a Chromium-based browser with --remote-debugging-port on this host, e.g. chromium/google-chrome/brave/Helium, set via WEBSEARCH_CDP_URL; run doctor() to check): navigate, click, type, press a key, evaluate JS, read page HTML/text, get the accessibility tree, or capture a PNG. Use when a page needs interaction (login form, search box, 'load more' button) — for plain reading use fetch, for structure use screenshot. One call = one fresh tab, closed afterwards; pass steps[] to run a multi-step flow (focus -> type -> Enter -> read) in a single tab. URLs are SSRF-validated. e.g. browser_action(action='click', url='https://example.com', selector='#more')",
@@ -1491,6 +1505,7 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                 r = await fetch_url(url,
                         max_chars=max_chars,
                         offset=offset,
+                        use_session=bool(arguments.get("use_session", False)),
                         focus=str(arguments.get("focus", "")),
                         cache_ttl=safe_int(arguments.get("cache_ttl", 3600)),
                         cache_bust=bool(arguments.get("cache_bust", False)),
@@ -1583,6 +1598,7 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                     return await fetch_url(url,
                             max_chars=max_chars,
                             offset=offset,
+                            use_session=bool(arguments.get("use_session", False)),
                             focus=str(arguments.get("focus", "")),
                             cache_ttl=safe_int(arguments.get("cache_ttl", 3600)),
                             cache_bust=bool(arguments.get("cache_bust", False)),
@@ -1661,6 +1677,29 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                 r["returned_lines"] = r["content"].count("\n") + 1
 
             # ── Optional in-tool distillation ────────────────────────
+            # Session honesty: if the caller asked to borrow their login, say
+            # whether it actually happened. An empty or expired export must not
+            # look like a successful authenticated read.
+            if arguments.get("use_session"):
+                try:
+                    import session_bridge as _sb
+                    _used = bool(_sb.dict_for(url))
+                    _st = _sb.status()
+                    r["session"] = {
+                        "used": _used,
+                        "cached": _st["cached"],
+                        "cookies_for_host": _used,
+                        "count": _st["count"],
+                        "age_s": _st["age_s"],
+                    }
+                    if not _used:
+                        r["session"]["unavailable"] = (
+                            "no cached cookies match this host; run "
+                            "'python session_bridge.py --export' with the "
+                            "browser open (or the cookies expired)")
+                except Exception as _e:  # noqa: BLE001
+                    r["session"] = {"used": False, "error": str(_e)[:120]}
+
             # Opt-in only. Never silently replaces content: the result
             # advertises distilled=true, raw_chars, and how to get the raw
             # text back, so the caller cannot mistake a summary for the page.
@@ -1676,6 +1715,53 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                 else:
                     r.setdefault("distill_skipped", dd.get("distill_skipped", ""))
             return _res(r)
+        elif name == "page_image":
+            _img_url = str(arguments["url"])
+            try:
+                _img_url = await _validate_url(_img_url)
+            except SecurityError as e:
+                return _res({"success": False, "url": _img_url,
+                             "error": str(e)})
+            import light_engine as _le
+            _fmt = str(arguments.get("format", "png") or "png").lower()
+            if not _le.available():
+                return _res({
+                    "success": False, "url": _img_url,
+                    "error": "light engine not installed",
+                    "how_to_enable": _le.describe().get("install_hint"),
+                    "alternative": "browser_action(action='screenshot', url=...) "
+                                   "works with a running browser",
+                })
+            if _fmt == "pdf":
+                _r = await _le.pdf(_img_url)
+                _data = _r.get("pdf") or b""
+                _ext = "pdf"
+            else:
+                _r = await _le.screenshot(
+                    _img_url,
+                    full_page=bool(arguments.get("full_page", True)))
+                _data = _r.get("png") or b""
+                _ext = "png"
+            if not _r.get("success") or not _data:
+                return _res({"success": False, "url": _img_url,
+                             "error": _r.get("error", "render failed"),
+                             "engine": _r.get("engine")})
+            _out = str(arguments.get("out") or "").strip()
+            if not _out:
+                _dir = os.path.expanduser("~/.cache/websearch/shots")
+                try:
+                    os.makedirs(_dir, mode=0o700, exist_ok=True)
+                except Exception:  # noqa: BLE001
+                    _dir = tempfile.gettempdir()
+                _digest = hashlib.sha256(
+                    (_img_url + _fmt + str(bool(arguments.get("full_page", True))))
+                    .encode()).hexdigest()[:16]
+                _out = os.path.join(_dir, f"{_digest}.{_ext}")
+            with open(_out, "wb") as _f:
+                _f.write(_data)
+            return _res({"success": True, "url": _img_url, "path": _out,
+                         "bytes": len(_data), "format": _ext,
+                         "engine": _r.get("engine"), "ms": _r.get("ms")})
         elif name == "screenshot":
             snap = await cdpa11y_snapshot(url=str(arguments["url"]),
                 verbose=bool(arguments.get("verbose",False)),

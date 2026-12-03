@@ -210,6 +210,60 @@ async def preflight(probe_network: bool = True) -> dict[str, Any]:
         "note": gai_note,
     })
 
+    # --- light engine: renders JS without a persistent browser ---
+    # Reported as its own lane because it decides whether a JavaScript shell can
+    # be read at all when no browser is running. It is never required: without
+    # it, such pages fall through to the CDP tier exactly as before.
+    try:
+        import light_engine as _le
+        _le_info = _le.describe()
+    except Exception as e:  # noqa: BLE001
+        _le_info = {"installed": False, "mode": "unknown",
+                    "install_hint": f"light_engine unavailable: {e}"}
+    _le_ok = bool(_le_info.get("installed")) and _le_info.get("mode") != "off"
+    lanes.append({
+        "id": "light_engine",
+        "name": "JavaScript rendering without a browser (moli one-shot tier)",
+        "status": "live" if _le_ok else "off",
+        "requires": "the moli binary (Apache-2.0/MIT). Optional, ~46 MB download.",
+        "how_to_enable": _le_info.get("install_hint") or "Installed.",
+        "note": (
+            f"{_le_info.get('version') or 'unknown version'} at "
+            f"{_le_info.get('path')}, mode {_le_info.get('mode')}, "
+            f"max {_le_info.get('concurrency')} concurrent, "
+            f"{_le_info.get('timeout_s')}s timeout. Renders pages whose content "
+            f"arrives after JavaScript; bot walls still go to Chromium."
+            if _le_ok else
+            "Not installed, so JavaScript-only pages still escalate to the "
+            "browser tier. Nothing is broken, just slower and heavier."
+        ),
+    })
+
+    # --- session cookies: read pages behind the user's own login ---
+    try:
+        import session_bridge as _sb
+        _sb_status = _sb.status()
+    except Exception as e:  # noqa: BLE001
+        _sb_status = {"cached": False, "count": 0, "age_s": None,
+                      "error": str(e)}
+    lanes.append({
+        "id": "session_cookies",
+        "name": "Logged-in reads (fetch(use_session=true) borrows the browser's cookies)",
+        "status": "live" if _sb_status.get("cached") else "needs_setup",
+        "requires": "a running browser to export from; the export is local-only, "
+                    "0600, and expires (default 600 s).",
+        "how_to_enable": "python session_bridge.py --export   (browser open, "
+                         "signed in), then fetch(use_session=true)",
+        "note": (
+            f"{_sb_status.get('count')} cookies for "
+            f"{_sb_status.get('domains')} domains, {_sb_status.get('age_s')}s old, "
+            f"ttl {_sb_status.get('ttl_s')}s. Values are never exposed."
+            if _sb_status.get("cached") else
+            "No export cached. use_session still works after one export; until "
+            "then it reports session.unavailable instead of pretending."
+        ),
+    })
+
     # --- synthesis: the written answer the caller reads ---
     # Either endpoint counts: the in-tool model is the default writer, Groq is
     # the fallback, so reporting this lane as unavailable when only the local

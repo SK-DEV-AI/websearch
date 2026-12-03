@@ -22,6 +22,7 @@ from ghost_state import CHALLENGE, CONTENT_OK, TERMINAL, classify, ghost
 import jsdata
 import feed_extract
 import hn_extract
+import light_engine
 import mathml
 import md_convert
 from search_gai import _get_optimized_page, _cleanup_orphan_tabs
@@ -33,6 +34,7 @@ import focus as focus_mod
 from config import QUALITY_FLOOR
 import config
 import fast_paths
+import session_bridge
 from fast_paths import fast_path_fetch
 
 logger = logging.getLogger("fetch")
@@ -465,6 +467,7 @@ async def _fetch_url(url: str, max_chars: int = 5000, main_content_only: bool = 
                     cache_ttl: int = 3600, cookies: dict | None = None,
                     quality_floor: float = 0.0, mineru: bool = False,
                     cache_bust: bool = False,
+                    use_session: bool = False,
                     include_metadata: bool = False) -> dict:
     """Fetch a URL with cache, focus filtering, and pagination via httpx + trafilatura.
 
@@ -626,13 +629,25 @@ async def _fetch_url(url: str, max_chars: int = 5000, main_content_only: bool = 
         reval = _reval.check(url)
         resp = None
         raw_html = None
+        # Declared outside the branch so the render tier below can use them
+        # even when the cheap read was served from the revalidation cache.
+        session_cookies: dict[str, str] = {}
         if reval and reval[0] == "fresh":
             raw_html = reval[1].decode("utf-8", errors="replace")
             status_used = reval[2]
         else:
             cond = dict(reval[1]) if reval and reval[0] == "revalidate" else None
             jar_cookies = _jar.dict_for(host, parsed.path or "/")
-            merged = {**jar_cookies, **(cookies or {})}
+            # `use_session` borrows the user's own logged-in cookies for this
+            # host. Order matters: cookies we were handed explicitly beat the
+            # borrowed session, and the session beats our own jar, because the
+            # jar only holds what some anonymous visit happened to receive.
+            if use_session:
+                try:
+                    session_cookies = session_bridge.dict_for(url)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("fetch: session cookies unavailable: %s", e)
+            merged = {**jar_cookies, **session_cookies, **(cookies or {})}
             try:
                 resp = await AsyncFetcher.get(url, timeout=15, stealthy_headers=True,
                                               cookies=merged or None,
@@ -704,6 +719,44 @@ async def _fetch_url(url: str, max_chars: int = 5000, main_content_only: bool = 
             if wayback:
                 return wayback
             # No snapshot — let content extraction continue for error page info
+
+        # ── Light engine (moli): render a JavaScript shell once ────
+        # The middle tier between "httpx got the document" and "escalate to the
+        # user's Chromium". A page whose content arrives after JS runs is not a
+        # plain document and not a hostile one; rendering it here costs ~2 s and
+        # ~100 MiB in a process that exits, instead of 87-95 MiB retained in a
+        # browser that must stay open. We take the rendered HTML and hand it to
+        # the SAME extractor below, so metadata, quality, cache and pagination
+        # behave exactly as they do for every other tier.
+        #
+        # It never replaces a good cheap read: the trigger is a detected shell
+        # (or WEBSEARCH_MOLI=always). Bot walls stay on Chromium, because a
+        # light engine has no WebGL and no UA-CH and is visible as such.
+        rendered_by = ""
+        render_skipped = ""
+        if raw_html and status_used < 400:
+            try:
+                _wants = (light_engine.mode() == "always"
+                          or light_engine.looks_like_js_shell(raw_html))
+            except Exception:  # noqa: BLE001 - detector must never break a fetch
+                _wants = False
+            if _wants:
+                if not light_engine.available():
+                    render_skipped = ("light engine not installed "
+                                      "(python light_engine.py --install)")
+                else:
+                    _r = await light_engine.render_html(
+                        url, cookies={**session_cookies, **(cookies or {})} or None)
+                    if _r.get("success"):
+                        raw_html = _r["html"]
+                        rendered_by = _r.get("engine") or "moli"
+                        logger.info("fetch: rendered %s with %s in %sms",
+                                    url, rendered_by, _r.get("ms"))
+                    else:
+                        render_skipped = str(_r.get("error") or "render failed")[:160]
+                        logger.info("fetch: render skipped for %s: %s",
+                                    url, render_skipped)
+
         # fresh reval entries have no live response — run the full
         # extraction path (works off raw_html + status_used) instead
         if not main_content_only and resp is not None:
@@ -716,6 +769,10 @@ async def _fetch_url(url: str, max_chars: int = 5000, main_content_only: bool = 
                                               offset, max_chars, method="httpx",
                                           include_metadata=include_metadata)
             result["raw_size"] = len(raw_html)
+            if rendered_by:
+                result["rendered_by"] = rendered_by
+            elif render_skipped:
+                result["render_skipped"] = render_skipped
             return result
 
         kw: dict[str, Any] = {
@@ -976,6 +1033,13 @@ async def _fetch_url(url: str, max_chars: int = 5000, main_content_only: bool = 
         if changed_info:
             result["changed"] = changed_info
         result["raw_size"] = raw_len
+        # Which engine actually produced this text, and if a render was wanted
+        # but did not happen, why. A caller must never have to guess whether a
+        # page was rendered or merely downloaded.
+        if rendered_by:
+            result["rendered_by"] = rendered_by
+        elif render_skipped:
+            result["render_skipped"] = render_skipped
         q = _extraction_quality(full_content, title=_best,
                                 url=url, raw_html=(raw_html or "").encode("utf-8", errors="replace") if isinstance(raw_html, str) else (raw_html or b""))
         result["quality"] = q
@@ -1003,6 +1067,8 @@ async def _fetch_url(url: str, max_chars: int = 5000, main_content_only: bool = 
                     result["raw_size"] = raw_len
                     result["quality"] = _extraction_quality(full_content, title=title or "", url=url)
                     result["low_quality"] = result["quality"] < QUALITY_FLOOR
+                    if rendered_by:
+                        result["rendered_by"] = rendered_by
             except Exception as e:
                 logger.warning("mineru rescue failed for %s: %s", url, e)
         return _attach_published(result, meta)
