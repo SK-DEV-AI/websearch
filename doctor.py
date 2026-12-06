@@ -269,13 +269,33 @@ async def preflight(probe_network: bool = True) -> dict[str, Any]:
     # the fallback, so reporting this lane as unavailable when only the local
     # model is configured would be wrong.
     try:
-        from distill import available as _dav
+        from distill import available as _dav, reachable as _dreach
         _local_ok = bool(_dav().get("available"))
-    except Exception:  # noqa: BLE001
+        # A key is not a lane. Probe the model itself (cached 10 min) so a
+        # retired name shows up here instead of in every caller's empty answer.
+        _health = {"checked": False, "ok": _local_ok, "cached": False}
+        if _local_ok:
+            _health = (await _dreach() if probe_network
+                       else {"checked": False, "ok": True, "cached": False,
+                             "model": _dav().get("model", "")})
+        _local_ok = bool(_local_ok and _health.get("ok"))
+    except Exception as e:  # noqa: BLE001
         _local_ok = False
+        _health = {"checked": False, "ok": False, "error": f"{type(e).__name__}: {e}"}
     _groq_ok = bool(os.environ.get("GROQ_API_KEYS", "").strip())
     synth_on = _groq_ok or _local_ok
     synth_cfg = synthesis_settings()
+    _model_note = ""
+    if _health.get("ok"):
+        _model_note = (f"Model answers: {_health.get('model')} "
+                       f"in {_health.get('ms')}ms"
+                       + (" (cached probe)" if _health.get("cached") else ""))
+    elif _health.get("checked"):
+        _model_note = ("Model does NOT answer: "
+                       f"{str(_health.get('error'))[:200]}. Nothing can write "
+                       "an answer with it - the response will say so.")
+    elif _health.get("error"):
+        _model_note = f"Model check failed: {str(_health.get('error'))[:200]}"
     lanes.append({
         "id": "synthesis",
         "name": "Search synthesis (the cited answer in search results)",
@@ -286,7 +306,11 @@ async def preflight(probe_network: bool = True) -> dict[str, Any]:
         "how_to_enable": "export DISTILL_API_KEY=<key> DISTILL_BASE_URL=<url> "
                          "DISTILL_MODEL=<model> for any OpenAI-compatible "
                          "endpoint, or export GROQ_API_KEYS=<key>",
-        "note": _synth_note(synth_on, _local_ok, _groq_ok, synth_cfg),
+        "note": _synth_note(synth_on, _local_ok, _groq_ok, synth_cfg)
+                + ((" | " + _model_note) if _model_note else ""),
+        "model": _health.get("model") or "",
+        "models": _health.get("models") or [],
+        "model_ok": bool(_health.get("ok")),
     })
 
     # Query planning used to be Groq-only, which meant a user with only the

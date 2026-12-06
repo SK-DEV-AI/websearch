@@ -116,6 +116,19 @@ def groq_keys() -> list[str]:
     return [k.strip() for k in raw.split(",") if k.strip()]
 
 
+def _model_gone(status: int, body: str) -> bool:
+    """True when the gateway is complaining about the model NAME.
+
+    Delegates to `distill.model_unavailable` so one predicate decides this for
+    every model call; a local copy here would drift.
+    """
+    try:
+        import distill
+        return distill.model_unavailable(status, body)
+    except Exception:  # noqa: BLE001
+        return status in (403, 404)
+
+
 def local_endpoint() -> dict:
     """The in-tool model as an endpoint, or {} when it is not configured."""
     try:
@@ -125,7 +138,8 @@ def local_endpoint() -> dict:
             return {}
         r = distill.resolve()
         return {"provider": "local", "base_url": r["base_url"],
-                "model": r["model"], "api_key": r["api_key"], "rotate": False}
+                "model": r["model"], "models": r.get("models") or [r["model"]],
+                "api_key": r["api_key"], "rotate": False}
     except Exception:  # noqa: BLE001
         return {}
 
@@ -329,6 +343,14 @@ async def _one(ep: dict, messages: list[dict], *, max_tokens: int | None,
             continue
         if resp.status_code != 200:
             last = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            if ep.get("models") and _model_gone(resp.status_code, resp.text):
+                nxt = [m for m in ep["models"] if m != ep["model"]]
+                if nxt:
+                    ep["models"] = nxt
+                    ep = {**ep, "model": nxt[0]}
+                    last = f"{nxt[0]} unavailable: {resp.text[:120]}"
+                    logger.info("llm: model gone, retrying on %s", nxt[0])
+                    continue
             if resp.status_code in (429, 500, 502, 503, 504):
                 # 429 is usually a spent quota: one retry here, then chat()
                 # hands the request to the next gateway.

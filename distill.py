@@ -94,15 +94,67 @@ def prefer() -> str:
     return PREFER.get()
 
 DEFAULT_BASE_URL = "http://127.0.0.1:11435/v1"
-DEFAULT_MODEL = "reflection/beam:free"
+# The in-tool model is a NAME, and names get retired: `reflection/beam:free`
+# answered 403 "The free Beam 1.0 tier has ended" for who knows how long while
+# doctor called the lane live. So the lane carries an ordered list of free
+# models and walks it when a gateway says the name does not exist any more.
+# Probe with probe_models.py; keep this list free-only.
+FAILOVER = (
+    "reflection/beam-contributor:free",   # 1M ctx, ~2.2s, answers
+    "recursive/flint-v1.1:free",          # 262k ctx, ~2.6s, answers
+    "stealth/glyph-cluster:free",         # 256k ctx, ~11s, answers
+)
+DEFAULT_MODEL = FAILOVER[0]
 _JCODE_CONFIG = os.path.expanduser("~/.jcode/config.toml")
+
+# A model name that is gone is a permanent error, not a hiccup: the next name
+# in the list gets the same request instead of the same failure twice.
+_MODEL_GONE_WORDS = ("has ended", "retired", "not found", "not recognized",
+                     "unknown model", "no such model", "does not exist",
+                     "not available", "deprecated")
+
+
+def model_unavailable(status: int, body: str) -> bool:
+    """True when the failure is about the NAME, not about the request."""
+    if status in (403, 404):
+        return True
+    if status != 400:
+        return False
+    low = (body or "").lower()
+    return "model" in low and any(w in low for w in _MODEL_GONE_WORDS)
+
+
+def models() -> list[str]:
+    """Ordered model names for the in-tool lane.
+
+    DISTILL_MODEL pins the first name; DISTILL_MODEL_FALLBACKS adds more; the
+    rest of the built-in free list follows. Deduplicated, order preserved, so a
+    caller can name one model and still have the lane survive a retirement.
+    """
+    out: list[str] = []
+    first = (os.environ.get("DISTILL_MODEL") or "").strip()
+    if first:
+        out.append(first)
+    for name in (os.environ.get("DISTILL_MODEL_FALLBACKS") or "").split(","):
+        name = name.strip()
+        if name and name not in out:
+            out.append(name)
+    for name in FAILOVER:
+        if name not in out:
+            out.append(name)
+    return out
 
 # Beam is served by two local gateways. The cmdcode2api one has a daily request
 # quota and answers 429 for the rest of the day once it is spent; the opencode
 # proxy serves the same model without that quota. They are the same model, so
 # the proxy belongs in the in-tool lane, not in the keyed-cloud fallback lane.
 PROXY_BASE_URL = "http://127.0.0.1:8787/v1"
-PROXY_MODEL = "beam-free"
+# The proxy's own free set, which has no daily request quota but answers
+# 429 "Free usage limit reached" when the free pool is drained. `beam-free`
+# itself is GONE from that gateway (HTTP 400, upstream protocol mismatch).
+PROXY_MODEL = "deepseek-v4.1-flash-free"
+PROXY_MODELS = ("deepseek-v4.1-flash-free", "hy4-flash-free",
+                "tinsel-alpha-free", "seaglass-alpha-free")
 PROXY_DEFAULT_KEY = "local-dev-key"  # the local proxy's dev key
 
 # An endpoint that rate-limits us is retired for a while instead of costing a
@@ -171,6 +223,10 @@ def _config_key() -> str:
     return m.group(1) if m else ""
 
 
+HEALTH_TTL = 600.0
+_HEALTH: dict[str, Any] = {}
+
+
 def resolve() -> dict:
     """Return {ok, base_url, model, api_key, source, error} without leaking the
     key value anywhere except the request itself."""
@@ -195,7 +251,78 @@ def resolve() -> dict:
                    f"{DEFAULT_BASE_URL} with model {DEFAULT_MODEL}",
         }
     return {"ok": True, "base_url": base_url, "model": model,
-            "provider": "local", "api_key": key, "source": source}
+            "provider": "local", "api_key": key, "source": source,
+            "models": [model] + [m for m in models() if m != model]}
+
+
+async def reachable(*, force: bool = False, ttl: float = HEALTH_TTL) -> dict:
+    """Does the in-tool lane actually answer? One tiny completion, cached.
+
+    A configured key proves nothing: `reflection/beam:free` reported as a live
+    lane for as long as its name was the hardcoded default, while every request
+    answered 403 "The free Beam 1.0 tier has ended". This walks the lane's model
+    list and returns what actually happened, so doctor can report the truth.
+
+    Cached for `ttl` seconds (600 by default): a health check that costs a round
+    trip on every call is a health check nobody runs. The budget is 128 tokens,
+    not 16: a reasoning model spends the small budget thinking and returns EMPTY
+    content, which reads as "model is dead" when it was the probe that was.
+    """
+    global _HEALTH
+    now = time.time()
+    if (not force and _HEALTH.get("model")
+            and now - _HEALTH.get("ts", 0.0) < ttl):
+        return {**_HEALTH, "cached": True}
+    cfg = resolve()
+    if not cfg.get("ok"):
+        out = {"checked": False, "ok": False, "model": cfg.get("model", ""),
+               "models": cfg.get("models") or [],
+               "base_url": cfg.get("base_url"),
+               "error": cfg.get("error", "no key"), "ms": 0,
+               "cached": False, "ts": now}
+        _HEALTH = out
+        return out
+    last = "no model tried"
+    for name in cfg.get("models") or [cfg["model"]]:
+        t0 = time.time()
+        try:
+            async with httpx.AsyncClient(
+                    timeout=min(float(settings()["timeout"] or 20), 25)) as c:
+                r = await c.post(
+                    f"{cfg['base_url']}/chat/completions",
+                    headers={"Authorization": f"Bearer {cfg['api_key']}",
+                             "Content-Type": "application/json"},
+                    json={"model": name, "temperature": 0, "max_tokens": 128,
+                          "messages": [{"role": "user",
+                                        "content": "Reply with the single word ok."}]})
+        except Exception as e:  # noqa: BLE001
+            last = f"{name}: {type(e).__name__}: {e}"
+            continue
+        ms = int((time.time() - t0) * 1000)
+        if r.status_code == 200:
+            try:
+                body = r.json()
+                msg = (body.get("choices") or [{}])[0].get("message") or {}
+                got = (msg.get("content") or "").strip()
+            except Exception:  # noqa: BLE001
+                got = ""
+            if got:
+                out = {"checked": True, "ok": True, "model": name,
+                       "models": cfg.get("models") or [],
+                       "base_url": cfg["base_url"], "error": "", "ms": ms,
+                       "cached": False, "ts": now, "reply": got[:32]}
+                _HEALTH = out
+                return out
+            last = f"{name}: HTTP 200 with empty content"
+            continue
+        last = f"{name}: HTTP {r.status_code}: {r.text[:160]}"
+        if not model_unavailable(r.status_code, r.text):
+            break
+    out = {"checked": True, "ok": False, "model": cfg["model"],
+           "models": cfg.get("models") or [], "base_url": cfg["base_url"],
+           "error": last, "ms": 0, "cached": False, "ts": now}
+    _HEALTH = out
+    return out
 
 
 def proxy_endpoint() -> dict:
@@ -212,6 +339,9 @@ def proxy_endpoint() -> dict:
         "base_url": (os.environ.get("DISTILL_PROXY_BASE_URL")
                      or PROXY_BASE_URL).rstrip("/"),
         "model": os.environ.get("DISTILL_PROXY_MODEL") or PROXY_MODEL,
+        "models": [os.environ.get("DISTILL_PROXY_MODEL") or PROXY_MODEL]
+                  + [m for m in PROXY_MODELS
+                     if m != (os.environ.get("DISTILL_PROXY_MODEL") or PROXY_MODEL)],
         "api_key": ((os.environ.get("DISTILL_PROXY_API_KEY") or "").strip()
                     or PROXY_DEFAULT_KEY),
         "ok": True,
@@ -426,6 +556,9 @@ async def _ask_one(text: str, question: str, cfg: dict,
     # payload-level way to forbid that; a gateway that rejects the field gets
     # one retry without it.
     send_no_tools = True
+    # Model names get retired (403 "tier has ended"). Walk the lane's list
+    # instead of handing the caller the same permanent error every time.
+    spare = [m for m in (cfg.get("models") or []) if m != cfg.get("model")]
     for attempt in range(1, retries + 1):
         payload = {
             "model": cfg["model"],
@@ -476,6 +609,17 @@ async def _ask_one(text: str, question: str, cfg: dict,
             last = f"HTTP 400 on tool_choice: {r.text[:120]}"
             logger.info("distill: %s rejected tool_choice, retrying without it",
                         cfg.get("provider"))
+            continue
+
+        if r.status_code != 200 and spare and model_unavailable(r.status_code, r.text):
+            nxt = spare.pop(0)
+            logger.info("distill: %s is gone (HTTP %s), trying %s",
+                        cfg["model"], r.status_code, nxt)
+            # In place: the caller reports `model` from this dict, and naming the
+            # model that was ASKED for instead of the one that ANSWERED is the
+            # same small lie that made the dead default invisible.
+            cfg["model"] = nxt
+            last = f"{nxt} unavailable: {r.text[:120]}"
             continue
 
         if r.status_code != 200:
