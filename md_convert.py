@@ -18,6 +18,14 @@ from html_to_markdown import ConversionOptions, convert
 
 _LINK_RE = re.compile(r"<a\b[^>]*>(.*?)</a>", re.S | re.I)
 _TABLE_RE = re.compile(r"<table\b.*?</table>", re.S | re.I)
+# trafilatura's HTML output emits table ROWS without their <table> wrapper
+# (`<tr><td>..</td></tr>` directly under <body>). html-to-markdown answers that
+# fragment with an empty string - not an error - and the caller then falls back
+# to plain text, which is how a rendered page lost 181 links. Wrap bare rows.
+_BARE_ROWS_RE = re.compile(r"(?is)((?:<tr\b.*?</tr>\s*)+)")
+# A self-closing anchor carries no text: `[](...)` in markdown is pure noise
+# (HN's vote arrows are exactly this).
+_VOID_LINK_RE = re.compile(r"<a\b[^>]*/>", re.I)
 
 # Boilerplate dropped on raw-DOM conversions (CDP/scrapling paths).
 # trafilatura-extracted HTML rarely contains these, so applying the list
@@ -64,6 +72,19 @@ def strip_link_runs(md: str, min_run: int = 5) -> str:
     return "\n".join(out)
 
 
+def wrap_bare_rows(html: str) -> str:
+    """Wrap `<tr>` runs that have no `<table>` ancestor in a table.
+
+    Idempotent: rows already inside a table are left alone (the regex requires
+    the run to be adjacent siblings, and a wrapped run becomes one table). This
+    is a repair for trafilatura's HTML serializer, which strips the table
+    element but keeps its rows.
+    """
+    if "<tr" not in html.lower() or "<table" in html.lower():
+        return html
+    return _BARE_ROWS_RE.sub(r"<table><tbody>\1</tbody></table>", html)
+
+
 def to_markdown(
     html: str,
     *,
@@ -78,6 +99,9 @@ def to_markdown(
         html = _TABLE_RE.sub("", html)
     if not include_links:
         html = _LINK_RE.sub(r"\1", html)
+    else:
+        html = _VOID_LINK_RE.sub("", html)
+    html = wrap_bare_rows(html)
     opts = ConversionOptions(
         extract_metadata=False,
         autolinks=include_links,
