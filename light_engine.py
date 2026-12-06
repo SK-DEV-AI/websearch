@@ -191,6 +191,25 @@ def visible_text_len(html: str) -> int:
     return len(_WS_RE.sub(" ", text).strip())
 
 
+def should_render(html: str, requested: str = "") -> bool:
+    """Decide one page's render, honouring a per-call override.
+
+    `requested` is the caller's own choice (auto | always | off) and wins over
+    WEBSEARCH_MOLI, so a caller can force a render on one table/row-heavy page
+    without changing the mode for every other request - or skip it for one page
+    that renders badly. An unknown value falls back to the configured mode
+    rather than silently meaning "off".
+    """
+    want = (requested or "").strip().lower()
+    if want not in ("auto", "always", "off"):
+        want = mode()
+    if want == "off":
+        return False
+    if want == "always":
+        return True
+    return looks_like_js_shell(html)
+
+
 def looks_like_js_shell(html: str) -> bool:
     """True when the delivered document is a mount point plus a bundle.
 

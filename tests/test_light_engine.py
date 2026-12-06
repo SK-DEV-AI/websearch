@@ -128,3 +128,42 @@ def test_status_never_exposes_values():
         assert "value" not in json.dumps(st)
     finally:
         session_bridge._mem.update({"at": 0.0, "cookies": [], "source": ""})
+
+
+# ── per-call render choice ─────────────────────────────────────
+
+def test_always_renders_a_complete_page(monkeypatch):
+    monkeypatch.setattr(config, "MOLI_MODE", "auto")
+    html = "<html><body>" + ("real prose. " * 400) + "</body></html>"
+    assert light_engine.should_render(html, "always") is True
+
+
+def test_off_never_renders_even_a_shell(monkeypatch):
+    monkeypatch.setattr(config, "MOLI_MODE", "always")
+    shell = ('<html><body><div id="root"></div><script src="a.js"></script>'
+             '<script src="b.js"></script></body></html>')
+    assert light_engine.should_render(shell, "off") is False
+
+
+def test_auto_follows_the_shell_detector(monkeypatch):
+    monkeypatch.setattr(config, "MOLI_MODE", "always")
+    shell = ('<html><body><div id="root"></div><script src="a.js"></script>'
+             '<script src="b.js"></script></body></html>')
+    prose = "<html><body><p>" + ("words. " * 400) + "</p></body></html>"
+    assert light_engine.should_render(shell, "auto") is True
+    assert light_engine.should_render(prose, "auto") is False
+
+
+def test_unknown_value_falls_back_to_the_configured_mode(monkeypatch):
+    monkeypatch.setattr(config, "MOLI_MODE", "off")
+    shell = '<html><script src="a.js"></script><script src="b.js"></script></html>'
+    assert light_engine.should_render(shell, "banana") is False
+    monkeypatch.setattr(config, "MOLI_MODE", "always")
+    assert light_engine.should_render(shell, "") is True
+
+
+def test_no_override_uses_the_configured_mode(monkeypatch):
+    monkeypatch.setattr(config, "MOLI_MODE", "auto")
+    shell = ('<html><body><div id="app"></div><script src="a.js"></script>'
+             '<script src="b.js"></script></body></html>')
+    assert light_engine.should_render(shell) is True

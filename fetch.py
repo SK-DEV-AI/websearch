@@ -468,6 +468,7 @@ async def _fetch_url(url: str, max_chars: int = 5000, main_content_only: bool = 
                     quality_floor: float = 0.0, mineru: bool = False,
                     cache_bust: bool = False,
                     use_session: bool = False,
+                    render: str = "",
                     include_metadata: bool = False) -> dict:
     """Fetch a URL with cache, focus filtering, and pagination via httpx + trafilatura.
 
@@ -736,8 +737,7 @@ async def _fetch_url(url: str, max_chars: int = 5000, main_content_only: bool = 
         render_skipped = ""
         if raw_html and status_used < 400:
             try:
-                _wants = (light_engine.mode() == "always"
-                          or light_engine.looks_like_js_shell(raw_html))
+                _wants = light_engine.should_render(raw_html, render)
             except Exception:  # noqa: BLE001 - detector must never break a fetch
                 _wants = False
             if _wants:
