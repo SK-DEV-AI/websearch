@@ -78,7 +78,7 @@ Sessions are local-only (they need CDP) and capped at 8.
 
 ## When to use what
 
-- **search** for finding information (9 engines, dedup+rerank+synthesis). **synthesize=false** when you only need raw results. Set `domain` for vertical search (code, academic, finance, health, travel, legal).
+- **search** for finding information (up to 11 engine lanes; the per-call `engines_used` / `engine_status` fields are the truth, not this count). **synthesize=false** when you only need raw results. Set `domain` for vertical search (code, academic, finance, health, travel, legal).
 - **fetch** to read a specific page (auto-CDP fallback on blocked pages. PDF/EPUB/DOCX support). Pass `distill=true` plus `distill_question` when the page is large and you only need facts from it: a local model compresses it first and the result says whether it was distilled, how big the raw text was, and how to get it back with `distill=false`.
 - **fetch_many** for 2+ known URLs in one call. **crawl** to walk a site with caps. **extract_links** for every link on a page. **extract_table** for tables as json/csv. **download** to save a file and get a path. **diff_page** to see whether a page changed since it was cached.
 - **screenshot** for LLM-readable page text (ARIA snapshot).
@@ -190,7 +190,7 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
             input_schema={"type": "object", "properties": {}},
         ),
         Tool(name="search",
-            description="Multi-engine web search with dedup, reranking, and synthesis. Use for open research questions; for a known URL use fetch, for papers use arxiv, for encyclopedic facts use wikipedia. depth=1 returns snippets with relevance_score+fetch_relevance per result. depth>=2 fetches full pages + re-ranks. synthesize=True (default) returns a cited answer with [N] citations. google_ai_only skips all engines for Google AI Mode. e.g. search(query='latest AI models', depth=1)",
+            description="Multi-engine web search with dedup, reranking, and synthesis. Use for open research questions; for a known URL use fetch, for papers use arxiv, for encyclopedic facts use wikipedia. depth=1 returns snippets with relevance_score+fetch_relevance per result. depth>=2 fetches full pages + re-ranks. Synthesis is OPT-IN: pass use_model=true (synthesize defaults to true but only runs when the model is enabled) to get a cited answer with [N] citations; without it you get the sources and an explicit synthesis_skipped. google_ai_only skips all engines for Google AI Mode. e.g. search(query='latest AI models', depth=1)",
             input_schema={"type": "object", "properties": {
                 "query": {"type": "string"}, "count": {"type": "integer", "default": 10},
                 "depth": {"type": "integer",
