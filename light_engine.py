@@ -88,6 +88,15 @@ def binary() -> str:
 
 
 def mode() -> str:
+    """off / auto / always.
+
+    `auto` fires only on a JS shell (2+ `<script` and <400 chars of visible
+    text) and is the default because it is the only mode that cannot hurt.
+    `always` is an experiment flag, NOT a recommendation: measured on 8 pages
+    (exec/bench-2026-12-06/BENCH.md) it bought zero content and lost 1,135 chars
+    of HN structure, 991 chars on GitHub and 0.07 quality on Wikipedia, because
+    a rendered table loses the links a plain HTML table still has.
+    """
     m = (config.MOLI_MODE or "auto").strip().lower()
     return m if m in ("auto", "off", "always") else "auto"
 

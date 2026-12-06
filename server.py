@@ -246,7 +246,7 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                     "mineru": {"type": "boolean", "default": False, "description": "Opt-in MinerU-HTML SLM re-extraction for low-quality pages (heavy, CPU, seconds per page)"},
                     "include_metadata": {"type": "boolean", "default": False, "description": "Opt-in: include the full machine-readable metadata (RDFa/JSON-LD/microdata/OpenGraph) in metadata. Off by default because it can be ~10x the article text; when off, metadata keeps a small useful subset (title + OG basics) and metadata_omitted reports the withheld keys and approximate size."},
                     "cookies": {"type": "array", "items": {"type": "object"}, "description": "Optional cookies injected into the request: [{name, value, domain?, path?}] (e.g. session cookie for a page behind login)"},
-                    "use_session": {"type": "boolean", "default": False, "description": "Borrow the cookies from the user's running browser for this URL's domain, so a page behind their login can be read without driving the browser. Export is cached briefly (WEBSEARCH_SESSION_TTL); an expired or empty session is reported as session.unavailable, never as a silent anonymous fetch. Cookie values are never returned."},
+                    "use_session": {"type": "boolean", "default": False, "description": "Borrow the cookies from the user's running browser for this URL's domain, so a page behind their login can be read without driving the browser. Export is cached briefly (WEBSEARCH_SESSION_TTL); an expired or empty session is reported as session.unavailable, never as a silent anonymous fetch. A session that returns LESS usable text than an anonymous fetch (signed-in pages often serve nav chrome first) is retried without cookies and reported as session.degraded, with both sizes. Cookie values are never returned."},
                     "use_model": {"type": "boolean", "default": False, "description": "Allow model calls for this request. OFF by default: fetch returns the page text it actually extracted. Needed for distill=true."},
                     "model": {"type": "string", "enum": ["", "local", "proxy", "groq"], "description": "Which lane distils this page: local, proxy or groq. Omit for the configured order with fall-through."},
                     "distill": {"type": "boolean", "default": False, "description": "Compress the page with the in-tool model before returning it, to save your context. Requires use_model=true (passing distill=true also enables it). Never silent - the result carries distill.distilled, raw_chars, the serving provider and how_to_get_raw, and the untouched text is one call away with distill=false. Skipped automatically below the size threshold, where it would cost more than it saves."},
@@ -1493,6 +1493,9 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
 
             host = ghost.host_of(url)
             route = ghost.route_for(host)
+            # Kept as a dict so the session-degradation check below can repeat the
+            # SAME request without cookies; a hand-copied kwargs list drifts.
+            fetch_kw: dict | None = None
 
             # ── Tier-1 fetch, routed by domain profile ──────────────
             if route == "skip_to_solve":
@@ -1502,10 +1505,9 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
             else:
                 # explicit model-supplied cookies win over the ghost vault
                 cookies = arguments.get("cookies") or (ghost.vault(host) if route == "warm" else None)
-                r = await fetch_url(url,
+                fetch_kw = dict(
                         max_chars=max_chars,
                         offset=offset,
-                        use_session=bool(arguments.get("use_session", False)),
                         focus=str(arguments.get("focus", "")),
                         cache_ttl=safe_int(arguments.get("cache_ttl", 3600)),
                         cache_bust=bool(arguments.get("cache_bust", False)),
@@ -1521,6 +1523,9 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                         quality_floor=float(arguments.get("quality_floor", 0.0)),
                         include_metadata=bool(arguments.get("include_metadata", False)),
                         mineru=bool(arguments.get("mineru", False)))
+                r = await fetch_url(url,
+                        use_session=bool(arguments.get("use_session", False)),
+                        **fetch_kw)
                 if r.get("success"):
                     if route == "warm":
                         ghost.warm_ok(host)
@@ -1697,6 +1702,46 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                             "no cached cookies match this host; run "
                             "'python session_bridge.py --export' with the "
                             "browser open (or the cookies expired)")
+                    elif r.get("success") and fetch_kw is not None:
+                        # A logged-in page is not automatically a better page.
+                        # Measured on github.com/trending: signed out the
+                        # extractor gets the trending list (8,468 chars,
+                        # quality 0.63); signed in it gets the notification
+                        # bar, the user nav and a promo block (779 chars,
+                        # quality 0.33) and stops. Returning that silently is
+                        # worse than not borrowing the login at all, so one
+                        # clean fetch decides and the loss is reported.
+                        _chars = len(r.get("content") or "")
+                        _q = r.get("quality")
+                        _looks_like_chrome = (_chars < 800
+                                              or (_q is not None and _q < 0.45))
+                        if _looks_like_chrome:
+                            try:
+                                _clean = await fetch_url(
+                                    url, use_session=False,
+                                    **{**fetch_kw, "cookies": None})
+                            except Exception as _e:  # noqa: BLE001
+                                logger.debug("fetch: clean comparison failed: %s", _e)
+                                _clean = None
+                            if _clean and _clean.get("success"):
+                                _clean_chars = len(_clean.get("content") or "")
+                                if _clean_chars > _chars * 1.5 + 200:
+                                    r = _clean
+                                    r["session"] = {
+                                        "used": True,
+                                        "cached": _st["cached"],
+                                        "count": _st["count"],
+                                        "age_s": _st["age_s"],
+                                        "degraded": True,
+                                        "cookies_chars": _chars,
+                                        "anonymous_chars": _clean_chars,
+                                        "note": (
+                                            "the borrowed session returned less "
+                                            "usable text than an anonymous "
+                                            "fetch (signed-in pages often "
+                                            "serve nav chrome first), so the "
+                                            "anonymous result is returned"),
+                                    }
                 except Exception as _e:  # noqa: BLE001
                     r["session"] = {"used": False, "error": str(_e)[:120]}
 
