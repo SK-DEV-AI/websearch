@@ -46,6 +46,7 @@ from wikipedia import (search_wikipedia, fetch_wikipedia_summary, fetch_wikipedi
 from arxiv import search_arxiv
 from site_mapper import map_site
 from research import search_multi, enrich
+from datefilter import resolve_window
 from extract import extract_content
 import webtools as _webtools
 import session as _session
@@ -190,7 +191,7 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
             input_schema={"type": "object", "properties": {}},
         ),
         Tool(name="search",
-            description="Multi-engine web search with dedup, reranking, and synthesis. Use for open research questions; for a known URL use fetch, for papers use arxiv, for encyclopedic facts use wikipedia. depth=1 returns snippets with relevance_score+fetch_relevance per result. depth>=2 fetches full pages + re-ranks. Synthesis is OPT-IN: pass use_model=true (synthesize defaults to true but only runs when the model is enabled) to get a cited answer with [N] citations; without it you get the sources and an explicit synthesis_skipped. google_ai_only skips all engines for Google AI Mode. e.g. search(query='latest AI models', depth=1)",
+            description="Multi-engine web search with dedup, reranking, and synthesis. Use for open research questions; for a known URL use fetch, for papers use arxiv, for encyclopedic facts use wikipedia. depth=1 returns snippets with relevance_score+fetch_relevance per result. depth>=2 fetches full pages + re-ranks. Synthesis is OPT-IN: pass use_model=true (synthesize defaults to true but only runs when the model is enabled) to get a cited answer with [N] citations; without it you get the sources and an explicit synthesis_skipped. google_ai_only skips all engines for Google AI Mode. TIME WINDOW: pass since (ISO date or 1d/7d/4w/3m/1y) and/or until (ISO date) to ask for recent material only; the response's date_filter block echoes the resolved absolute dates and names which engines honored the window and which could not. e.g. search(query='latest AI models', since='7d', depth=1)",
             input_schema={"type": "object", "properties": {
                 "query": {"type": "string"}, "count": {"type": "integer", "default": 10},
                 "depth": {"type": "integer",
@@ -200,8 +201,10 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 "safesearch": {"type": "string", "enum": ["off","moderate","strict"], "default": "moderate"},
                 "language": {"type": "string", "default": "en", "description": "Content language for Wikipedia/summaries"},
                 "upload_urls": {"type": "array", "items": {"type": "string"}, "description": "GAI file upload: supported formats .avif .bmp .heic .heif .jpeg .pdf .png .webp. 10MB max. Only one file per call (GAI drops all but the last). Local: file:///path or remote URL."},
-                "start_date": {"type": "string", "description": "Tavily date filter start (YYYY-MM-DD)"},
-                "end_date": {"type": "string", "description": "Tavily date filter end (YYYY-MM-DD)"},
+                "start_date": {"type": "string", "description": "Alias for since (ISO YYYY-MM-DD). Prefer since."},
+                "end_date": {"type": "string", "description": "Alias for until (ISO YYYY-MM-DD). Prefer until."},
+                "since": {"type": "string", "description": "Only return material published from this date on. ISO YYYY-MM-DD (2026-12-01) or a relative shorthand: 1d, 7d, 4w, 3m, 1y (resolved against now, UTC). The resolved absolute window is echoed back in date_filter."},
+                "until": {"type": "string", "description": "Only return material published up to this date (ISO YYYY-MM-DD). Relative shorthands are for since only. A future date is clamped to today. The result's date_filter lists which engines honored the window and which could not."},
                 "include_domains": {"type": "array", "items": {"type": "string"}, "description": "Tavily domain include filter"},
                 "exclude_domains": {"type": "array", "items": {"type": "string"}, "description": "Tavily domain exclude filter"},
                 "use_model": {"type": "boolean", "default": False, "description": "Allow model calls for this request (query rewriting, rerank helpers, synthesis, follow-up). OFF by default: you get real results and pay no model tokens, which is what a swarm wants. Turn it on when you want a cited answer instead of material to read."},
@@ -402,6 +405,8 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 "start": {"type": "integer", "default": 0},
                 "id_list": {"type": "string", "description": "Comma-delimited arXiv IDs"},
                 "category": {"type": "string", "description": "arXiv category filter (e.g. cs.AI, math.CO)"},
+                "since": {"type": "string", "description": "Only papers submitted on/after this ISO date (YYYY-MM-DD) or relative shorthand (7d, 3m, 1y); enforced server-side via arXiv submittedDate."},
+                "until": {"type": "string", "description": "Only papers submitted on/before this ISO date (YYYY-MM-DD); enforced server-side via arXiv submittedDate."},
                 "raw_query": {"type": "string", "description": "Raw arXiv search_query syntax with boolean operators (AND/OR/ANDNOT), phrase, wildcards. Overrides query+search_field."}},
                 "required": ["query"]}),
         Tool(name="map_site",
@@ -1353,6 +1358,17 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
             query = str(arguments.get("query", "")).strip()
             if not query:
                 return _res({"success": False, "error": "query must not be empty"})
+            # Validate the time window before any engine spends a request. A bad
+            # window is a repairable error, never a silently empty result set.
+            _win = resolve_window(
+                str(arguments.get("since") or arguments.get("start_date") or ""),
+                str(arguments.get("until") or arguments.get("end_date") or ""))
+            if _win.get("error"):
+                return _res({"success": False, "error": _win["error"],
+                             "fix": _win.get("fix", []),
+                             "date_filter": {"since": None, "until": None,
+                                             "applied": [], "unsupported": [],
+                                             "note": _win["error"]}})
             # Depth default follows whether a model lane exists: fetching full
             # pages only pays off when something reads them. Explicit depth
             # always wins, and WEBSEARCH_DEFAULT_DEPTH pins the default.
@@ -1382,7 +1398,9 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                 anysearch_language=str(arguments.get("anysearch_language","")),
                 cdp_url=HELIUM_CDP,
                 depth=depth,
-                history=str(arguments.get("history", "")))
+                history=str(arguments.get("history", "")),
+                since=_win.get("since") or "",
+                until=_win.get("until") or "")
             # Publish what we have: if this call hits the server deadline, the
             # caller gets its sources instead of an empty error.
             _ops.hold(r)
@@ -1442,7 +1460,9 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                                 search_type=str(arguments.get("search_type", "auto")),
                                 timelimit=str(arguments.get("timelimit", "")),
                                 safesearch=str(arguments.get("safesearch", "moderate")),
-                                language=lang, cdp_url=HELIUM_CDP)
+                                language=lang, cdp_url=HELIUM_CDP,
+                                since=_win.get("since") or "",
+                                until=_win.get("until") or "")
                             if extra.get("success"):
                                 if depth >= 2 and extra.get("results"):
                                     try:
@@ -1922,6 +1942,11 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                 namespace=safe_int(arguments.get("namespace", 0)))
             return _res({"success": True, "results": r})
         elif name == "arxiv":
+            _arwin = resolve_window(str(arguments.get("since", "")),
+                                    str(arguments.get("until", "")))
+            if _arwin.get("error"):
+                return _res({"success": False, "error": _arwin["error"],
+                             "fix": _arwin.get("fix", [])})
             r = await search_arxiv(query=str(arguments.get("query","")),
                 count=safe_int(arguments.get("count",3)),
                 search_field=str(arguments.get("search_field","all")),
@@ -1930,7 +1955,15 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                 start=safe_int(arguments.get("start",0)),
                 id_list=str(arguments.get("id_list","")),
                 category=str(arguments.get("category","")),
-                raw_query=str(arguments.get("raw_query","")))
+                raw_query=str(arguments.get("raw_query","")),
+                since=_arwin.get("since") or "",
+                until=_arwin.get("until") or "")
+            if _arwin.get("since") or _arwin.get("until"):
+                r["date_filter"] = {
+                    "since": _arwin.get("since"), "until": _arwin.get("until"),
+                    "applied": ["arxiv"], "unsupported": [],
+                    "note": _arwin.get("note") or "server-side submittedDate filter",
+                    "detail": {"arxiv": "server"}}
             return _res({"success": True, **r})
 
         elif name == "extract":

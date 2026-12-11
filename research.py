@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import datetime as _dt
 import logging
 import re
 import time
@@ -28,6 +29,10 @@ from merge import (merge_base, blend, apply_coverage, apply_authority, finalize,
                    detect_intent, is_weak, merged_total, norm_key, verticals_for,
                    apply_six_signal)
 from verticals import run as vertical_run
+from datefilter import (resolve_window, coarse_bucket, coarse_timelimit,
+                        coarse_reddit_time_filter, result_date, in_window,
+                        build_date_filter_block, SERVER_EXACT,
+                        CLIENT_FILTERABLE)
 
 
 
@@ -324,8 +329,34 @@ async def search_multi(query: str, count: int = 10, cdp_url: str | None = None,
                        anysearch_language: str = "",
                         anysearch_params: dict | None = None,
                         depth: int = 1,
-                       history: str = "") -> dict:
+                       history: str = "",
+                       since: str = "", until: str = "") -> dict:
     _start = time.monotonic()
+    # One time-window concept for every engine. Resolve it FIRST: a bad window
+    # must be a repairable error before any lane spends a request on it, and a
+    # match computed against "now" is echoed back as absolute ISO dates.
+    _window = resolve_window(since or start_date, until or end_date)
+    if _window.get("error"):
+        return {"success": False, "error": _window["error"],
+                "fix": _window.get("fix", []),
+                "date_filter": {"since": None, "until": None, "applied": [],
+                                "unsupported": [],
+                                "note": _window["error"]}}
+    _since = _window.get("since") or ""
+    _until = _window.get("until") or ""
+    _windowed = bool(_since or _until)
+    _window_note = _window.get("note", "")
+    _bucket = coarse_bucket(_since, _until) if _windowed else ""
+    _since_d = _dt.date.fromisoformat(_since) if _since else None
+    _until_d = _dt.date.fromisoformat(_until) if _until else None
+    if _windowed:
+        # The existing coarse knobs (ddg/brave timelimit, Google News when=,
+        # reddit time_filter) are reused when the window maps onto a bucket.
+        if not timelimit:
+            timelimit = coarse_timelimit(_bucket)
+        start_date, end_date = _since, _until
+    _reddit_tf = coarse_reddit_time_filter(_bucket) if _bucket else "all"
+    _client_stats: dict[str, dict] = {}
     rewritten_query = ""
     search_need = "general"
     out_subqueries: list[dict] = []
@@ -531,15 +562,16 @@ async def search_multi(query: str, count: int = 10, cdp_url: str | None = None,
             "reddit": asyncio.create_task(_multi_search(
                 lambda q, **kw: _reddit_search(q, count, **kw), multi_variants,
                 subreddit=reddit_subreddit or None, include_comments=reddit_comments,
-                include_ai_summary=True)),
+                include_ai_summary=True, time_filter=_reddit_tf)),
             "arxiv": asyncio.create_task(_multi_search(search_arxiv, multi_variants,
-                count=min(count, 10))),
+                count=min(count, 10), since=_since, until=_until)),
             "anysearch": asyncio.create_task(_multi_search(search_anysearch, multi_variants,
                 count=min(count, 20), domain=domain,
                 tag=anysearch_tag, zone=anysearch_zone, language=anysearch_language,
                 params=anysearch_params)),
             "tinyfish": asyncio.create_task(_multi_search(tinyfish_search, multi_variants,
-                count=min(count, 50), domain_type=_detect_tinyfish_type(query), goal=query)),
+                count=min(count, 50), domain_type=_detect_tinyfish_type(query), goal=query,
+                after_date=_since, before_date=_until)),
             "bingrss": asyncio.create_task(_multi_search(search_bing_web, multi_variants[:1],
                 count=min(count, 10))),
             **ddg_tasks,
@@ -613,6 +645,30 @@ async def search_multi(query: str, count: int = 10, cdp_url: str | None = None,
                 engine_reported_totals[eng_name] = int(ta)
             for r in results_list:
                 if isinstance(r, dict) and "error" not in r and r.get("url"):
+                    new_eng = "duckduckgo" if key.startswith("ddg") else (
+                        "google-news-rss" if key == "rss" else (
+                            "wikipedia" if key == "wiki" else key))
+                    if key.startswith("vert_"):
+                        new_eng = key[5:]
+                    # Exact client-side window: engines with no server filter
+                    # but trustworthy per-result dates. Dated out-of-window
+                    # results are dropped; undated ones are kept and counted,
+                    # because there is nothing to judge them by.
+                    if (_windowed and new_eng in CLIENT_FILTERABLE
+                            and new_eng not in SERVER_EXACT):
+                        _st = _client_stats.setdefault(new_eng, {
+                            "total": 0, "dated": 0, "undated": 0,
+                            "dropped": 0, "kept": 0})
+                        _st["total"] += 1
+                        _day = result_date(r)
+                        if _day is None:
+                            _st["undated"] += 1
+                        else:
+                            _st["dated"] += 1
+                            if not in_window(_day, _since_d, _until_d):
+                                _st["dropped"] += 1
+                                continue
+                        _st["kept"] += 1
                     # Post-merge domain scoping (landscape 🥉): tavily filters
                     # natively, but DDG/brave/rss/reddit/verticals don't —
                     # apply include/exclude uniformly here.
@@ -623,11 +679,6 @@ async def search_multi(query: str, count: int = 10, cdp_url: str | None = None,
                                 d.lower() in _h for d in exclude_domains))):
                         continue
                     if key != "reddit" or r.get("engine") in ("reddit", "reddit-comment", "reddit-ai-summary"):
-                        new_eng = "duckduckgo" if key.startswith("ddg") else (
-                            "google-news-rss" if key == "rss" else (
-                                "wikipedia" if key == "wiki" else key))
-                        if key.startswith("vert_"):
-                            new_eng = key[5:]
                         # Preserve sub-engine (e.g., reddit-ai-summary, reddit-comment)
                         cur = r.get("engine")
                         if not cur or cur == key or cur == new_eng:
@@ -826,6 +877,17 @@ async def search_multi(query: str, count: int = 10, cdp_url: str | None = None,
     if rewritten_query and rewritten_query != query:
         out["rewritten_query"] = rewritten_query
     out["search_need"] = search_need
+    if _windowed:
+        try:
+            out["date_filter"] = build_date_filter_block(
+                since=_since, until=_until, engines_used=engines_used,
+                server_applied={e for e in engines_used if e in SERVER_EXACT},
+                coarse=_bucket, client_stats=_client_stats, note=_window_note)
+        except Exception as _df_err:  # never break a search over reporting
+            out["date_filter"] = {"since": _since or None,
+                                  "until": _until or None,
+                                  "applied": [], "unsupported": [],
+                                  "note": f"date_filter build failed: {_df_err}"}
     if out_subqueries:
         out["subqueries"] = out_subqueries
     if _reranker_disabled():

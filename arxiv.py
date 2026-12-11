@@ -9,18 +9,31 @@ from config import get_http_client
 async def search_arxiv(query: str, count: int = 3, search_field: str = "all",
                        sort_by: str = "relevance", sort_order: str = "descending",
                        start: int = 0, id_list: str = "",
-                       category: str = "", raw_query: str = "") -> dict:
+                       category: str = "", raw_query: str = "",
+                       since: str = "", until: str = "") -> dict:
+    # arXiv enforces a submission-date window server-side:
+    #   submittedDate:[202612010000 TO 202612112359]
+    # `since`/`until` are the same ISO vocabulary as the search tool.
+    _date_q = ""
+    if since or until:
+        lo = (since.replace("-", "") + "0000") if since else "199101010000"
+        hi = (until.replace("-", "") + "2359") if until else "299912312359"
+        _date_q = f"submittedDate:[{lo} TO {hi}]"
     try:
         if raw_query:
-            params = {"search_query": raw_query, "start": start,
+            sq = raw_query + (f" AND {_date_q}" if _date_q else "")
+            params = {"search_query": sq, "start": start,
                 "max_results": min(count, 50), "sortBy": sort_by, "sortOrder": sort_order}
         elif id_list:
+            # Date filtering is meaningless for an explicit ID list.
             params = {"id_list": id_list, "start": start,
                 "max_results": min(count, 50), "sortBy": sort_by, "sortOrder": sort_order}
         else:
             search_q = f"{search_field}:{query}" if search_field != "all" else f"all:{query}"
             if category:
                 search_q += f" AND cat:{category}"
+            if _date_q:
+                search_q += f" AND {_date_q}"
             params = {"search_query": search_q, "start": start,
                 "max_results": min(count, 50), "sortBy": sort_by, "sortOrder": sort_order}
         c = get_http_client()
