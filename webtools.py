@@ -510,6 +510,7 @@ async def crawl(
     frontier = [(start_url, 0)]
     pages: list[dict[str, Any]] = []
     stop_reason = "completed"
+    discovery_truncated = False
     sem = asyncio.Semaphore(max(1, min(int(concurrency or 2), 5)))
 
     while frontier:
@@ -526,6 +527,7 @@ async def crawl(
         next_level: list[tuple[str, int]] = []
 
         async def visit(item: tuple[str, int]) -> tuple[dict[str, Any], list[str]]:
+            nonlocal discovery_truncated
             u, depth = item
             async with sem:
                 if respect_robots:
@@ -546,8 +548,10 @@ async def crawl(
                         lr = await extract_links(u, same_domain=same_domain,
                                                  max_links=200, include_text=False)
                         found = [l["url"] for l in lr.get("links", [])]
+                        discovery_truncated = discovery_truncated or bool(lr.get("truncated"))
                     except Exception:
-                        pass
+                        logger.exception("crawl link discovery failed for %s", u)
+                        found = []
                 page = {
                     "url": u,
                     "depth": depth,
@@ -569,9 +573,12 @@ async def crawl(
                 if k in seen or not ok(u):
                     continue
                 if len(seen) >= cap_urls * 4:   # keep discovery itself bounded
+                    discovery_truncated = True
                     break
                 seen.add(k)
                 next_level.append((u, page.get("depth", 0) + 1))
+        if len(next_level) > cap_urls * 2:
+            discovery_truncated = True
         frontier = next_level[: cap_urls * 2]
 
     return {
@@ -582,7 +589,8 @@ async def crawl(
         "discovered": len(seen),
         "max_depth": cap_depth,
         "stop_reason": stop_reason,
-        "truncated": stop_reason != "completed",
+        "discovery_truncated": discovery_truncated,
+        "truncated": stop_reason != "completed" or discovery_truncated,
         "pages": pages,
     }
 

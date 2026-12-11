@@ -310,7 +310,7 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 "respect_robots": {"type": "boolean", "default": True}},
                 "required": ["urls"]}),
          Tool(name="crawl",
-            description="Breadth-first crawl of a site with hard caps. Replaces a bespoke scraper and makes politeness non-optional: per-page cap, depth cap, robots.txt, dedup, concurrency limit. Returns each page's title and trimmed content plus a stop_reason so you know whether the site was exhausted or a cap stopped it. Use for 'read this whole docs site'; for a known list of URLs use fetch_many.",
+            description="Breadth-first crawl of a site with hard caps. Replaces a bespoke scraper and makes politeness non-optional: per-page cap, depth cap, robots.txt, dedup, concurrency limit. Returns each page's title and trimmed content plus a stop_reason so you know whether the site was exhausted or a cap stopped it. `truncated` is true when page output or link discovery hit a cap; `discovery_truncated` isolates the latter. Use for 'read this whole docs site'; for a known list of URLs use fetch_many.",
             input_schema={"type": "object", "properties": {
                 "start_url": {"type": "string"},
                 "max_depth": {"type": "integer", "default": 1, "description": "Link hops from start (0-5)"},
