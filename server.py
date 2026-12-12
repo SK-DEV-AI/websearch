@@ -177,6 +177,93 @@ def _annotated(tools: list[Tool]) -> list[Tool]:
     return tools
 
 
+# ───────────────────── structured results ─────────────────────
+# `structuredContent` is ADDITIVE: the text block below is the same bytes it
+# always was, so a client that only reads text is unaffected. A successful
+# call mirrors its own text payload exactly (the text is parsed back, so the
+# two can never drift), while a failed call always carries one uniform
+# {success, error, fix, detail} envelope so a model does not have to parse
+# prose to learn that nothing worked.
+#
+# `outputSchema` is declared ONLY for envelopes whose shape is enforced for
+# every success path AND the error envelope (a strict client validates error
+# results against the same schema, so a schema that only fits success would
+# reject a valid failure).
+
+_ERROR_OUTPUT_PROPERTIES = {
+    "success": {"type": "boolean"},
+    "error": {"type": "string"},
+    "fix": {"type": "string"},
+    "detail": {"type": "object"},
+}
+
+_PING_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "all_reachable": {"type": "boolean"},
+        "connectivity": {"type": "object"},
+        **_ERROR_OUTPUT_PROPERTIES,
+    },
+    "required": ["success"],
+    "additionalProperties": True,
+}
+
+_DOCTOR_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "summary": {"type": "object"},
+        "lanes": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "status": {"type": "string"},
+                "requires": {"type": "string"},
+                "how_to_enable": {"type": "string"},
+                "note": {"type": "string"},
+            },
+            "required": ["id", "name", "status"],
+            "additionalProperties": True,
+        }},
+        "env": {"type": "object"},
+        "limits": {"type": "object"},
+        **_ERROR_OUTPUT_PROPERTIES,
+    },
+    "required": ["success"],
+    "additionalProperties": True,
+}
+
+
+def _error_envelope(payload: dict[str, Any]) -> dict[str, Any]:
+    """One error shape for every failure, whatever the tool's own payload was.
+
+    `detail` keeps the original payload so a structured reader loses nothing.
+    """
+    fix = payload.get("fix") or payload.get("next_action") or ""
+    if isinstance(fix, (list, tuple)):
+        fix = "; ".join(str(item) for item in fix)
+    error = payload.get("error") or payload.get("message") or "tool call failed"
+    return {"success": False, "error": str(error), "fix": str(fix),
+            "detail": payload}
+
+
+def _result(data: Any, *, is_error: bool) -> CallToolResult:
+    """Build a CallToolResult whose structured content can never disagree with
+    its text block: structured content is the parsed text payload itself."""
+    text = json.dumps(data, default=str)
+    structured = None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        structured = _error_envelope(parsed) if is_error else parsed
+    return CallToolResult(content=[TextContent(type="text", text=text)],
+                          structured_content=structured, is_error=is_error)
+
+
 async def handle_list_tools(ctx, params) -> ListToolsResult:
     return ListToolsResult(tools=_annotated([
         Tool(name="doctor",
@@ -185,10 +272,12 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 "probe_network": {"type": "boolean", "default": True,
                                   "description": "Run an outbound HTTPS check (adds ~1s)"},
             }},
+            output_schema=_DOCTOR_OUTPUT_SCHEMA,
         ),
         Tool(name="ping",
             description="Lightweight connectivity check — verifies internet and key search endpoints are reachable. Use before expensive calls when connectivity is uncertain. No params needed. e.g. ping()",
             input_schema={"type": "object", "properties": {}},
+            output_schema=_PING_OUTPUT_SCHEMA,
         ),
         Tool(name="search",
             description="Multi-engine web search with dedup, reranking, and synthesis. Use for open research questions; for a known URL use fetch, for papers use arxiv, for encyclopedic facts use wikipedia. depth=1 returns snippets with relevance_score+fetch_relevance per result. depth>=2 fetches full pages + re-ranks. Synthesis is OPT-IN: pass use_model=true (synthesize defaults to true but only runs when the model is enabled) to get a cited answer with [N] citations; without it you get the sources and an explicit synthesis_skipped. google_ai_only skips all engines for Google AI Mode. TIME WINDOW: pass since (ISO date or 1d/7d/4w/3m/1y) and/or until (ISO date) to ask for recent material only; the response's date_filter block echoes the resolved absolute dates and names which engines honored the window and which could not. e.g. search(query='latest AI models', since='7d', depth=1)",
@@ -1191,7 +1280,7 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
     name = params.name
     arguments = params.arguments or {}
     if not isinstance(arguments, dict):
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(_err_annotate({"error": "arguments must be a dict"})))], is_error=True)
+        return _result(_err_annotate({"error": "arguments must be a dict"}), is_error=True)
 
     # ── per-call model policy ────────────────────────────────────────
     # The model is OFF unless this call asked for it. A tool that returns the
@@ -1225,7 +1314,7 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
         ok = isinstance(data, dict) and data.get("success", False)
         if not ok and isinstance(data, dict):
             _err_annotate(data)
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(data, default=str))], is_error=not ok)
+        return _result(data, is_error=not ok)
 
     try:
         if name == "doctor":
@@ -2018,17 +2107,17 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                     r["compact"] = True
             return _res(r)
         else:
-            return CallToolResult(content=[TextContent(type="text", text=json.dumps(_err_annotate({"error": f"Unknown tool: {name}"})))], is_error=True)
+            return _result(_err_annotate({"error": f"Unknown tool: {name}"}), is_error=True)
     except ValueError as e:
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(_err_annotate({"error": str(e)})))], is_error=True)
+        return _result(_err_annotate({"error": str(e)}), is_error=True)
     except KeyError as e:
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(_err_annotate({"error": f"Missing required argument: {e}"})))], is_error=True)
+        return _result(_err_annotate({"error": f"Missing required argument: {e}"}), is_error=True)
     except TypeError as e:
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(_err_annotate({"error": str(e)})))], is_error=True)
+        return _result(_err_annotate({"error": str(e)}), is_error=True)
     except RuntimeError as e:
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(_err_annotate({"error": str(e)})))], is_error=True)
+        return _result(_err_annotate({"error": str(e)}), is_error=True)
     except Exception as e:
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(_err_annotate({"error": f"{type(e).__name__}: {e}", "errorKind": _err_exc(e)})))], is_error=True)
+        return _result(_err_annotate({"error": f"{type(e).__name__}: {e}", "errorKind": _err_exc(e)}), is_error=True)
 
 
 async def handle_call_tool(ctx, params) -> CallToolResult:
@@ -2051,10 +2140,7 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
         _ops.note_slow(name, time.perf_counter() - t0)
         return out
     payload = out if isinstance(out, dict) else {"success": False, "error": str(out)}
-    return CallToolResult(
-        content=[TextContent(type="text",
-                             text=json.dumps(_err_annotate(payload), default=str))],
-        is_error=not payload.get("success", False))
+    return _result(_err_annotate(payload), is_error=not payload.get("success", False))
 
 
 server = Server("websearch", instructions=INSTRUCTIONS,
