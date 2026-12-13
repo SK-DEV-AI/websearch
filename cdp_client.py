@@ -349,8 +349,14 @@ class CDPPage:
         def on_frame_navigated(params, sess_id):
             if sess_id == self._session_id:
                 frame = params.get("frame", {})
-                if frame.get("id") == frame.get("loaderId"):
-                    self._url = frame.get("url", self._url)
+                # The MAIN frame has no parentId. The old test
+                # (``id == loaderId``) is never true in CDP — frame id and
+                # loader id are different values — so page.url stayed frozen
+                # at the last goto() and every url-based wait/result read the
+                # wrong address (measured after an Enter submit: location.href
+                # was /wiki/CachyOS while page.url said /wiki/Main_Page).
+                if not frame.get("parentId"):
+                    self._url = frame.get("url") or self._url
                     self._cur_loader = frame.get("loaderId")
 
         self._nav_listener = on_frame_navigated
@@ -536,6 +542,23 @@ class CDPPage:
             )
         return True
 
+    # Virtual-key codes for the keys a caller actually presses. Chrome only
+    # synthesises a *real* key event (form submit on Enter, arrow navigation
+    # in a select) when windowsVirtualKeyCode is present; without it the DOM
+    # event has keyCode 0 and site JS that checks keyCode ignores the press
+    # (verified on Wikipedia's search box: key=Enter without VK 13 typed the
+    # text but never submitted the form).
+    _VK = {
+        "Enter": 13, "Tab": 9, "Escape": 27, "Backspace": 8, "Space": 32,
+        "ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40,
+        "Delete": 46, "Home": 36, "End": 35, "PageUp": 33, "PageDown": 34,
+    }
+    # Keys whose default browser action comes from the *char* event, not the
+    # raw keydown: Enter submits a form, Tab moves focus. Chrome/Playwright
+    # send rawKeyDown -> char -> keyUp for these. Skipping char was measured
+    # on Wikipedia's search box: VK 13 alone still never submitted the form.
+    _VK_TEXT = {"Enter": "\r", "Tab": "\t", "Space": " "}
+
     async def press_key(self, key: str, code: str = ""):
         """Press and release a single key via CDP Input domain.
 
@@ -543,16 +566,137 @@ class CDPPage:
         """
         if not code:
             code = key
+        vk = self._VK.get(key)
+        down: dict[str, Any] = {"type": "rawKeyDown", "key": key, "code": code}
+        up: dict[str, Any] = {"type": "keyUp", "key": key, "code": code}
+        if vk is not None:
+            down["windowsVirtualKeyCode"] = vk
+            down["nativeVirtualKeyCode"] = vk
+            up["windowsVirtualKeyCode"] = vk
+            up["nativeVirtualKeyCode"] = vk
+        elif len(key) == 1:
+            down["type"] = "keyDown"
+            down["text"] = key
+            down["unmodifiedText"] = key
         await self._session.send(
-            "Input.dispatchKeyEvent",
-            {"type": "keyDown", "key": key, "code": code},
+            "Input.dispatchKeyEvent", down,
+            session_id=self._session_id, timeout=10,
+        )
+        if vk is not None and key in self._VK_TEXT:
+            await self._session.send(
+                "Input.dispatchKeyEvent",
+                {"type": "char", "key": key, "code": code,
+                 "text": self._VK_TEXT[key], "unmodifiedText": self._VK_TEXT[key],
+                 "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk},
+                session_id=self._session_id, timeout=10,
+            )
+        await self._session.send(
+            "Input.dispatchKeyEvent", up,
+            session_id=self._session_id, timeout=10,
+        )
+
+    async def enable_focus_emulation(self) -> bool:
+        """Make a background tab behave as a focused page.
+
+        CDP creates our tabs in the background (visibilityState "hidden",
+        document.hasFocus() false) and Chrome DROPS Input.dispatchKeyEvent /
+        dispatchMouseEvent for them — measured on Helium 159: a keydown
+        listener saw nothing and Enter never submitted a form until this was
+        enabled, after which the same Enter navigated. Every input action
+        (click, typing, hover, keys) must call this first.
+        """
+        try:
+            await self._session.send(
+                "Emulation.setFocusEmulationEnabled", {"enabled": True},
+                session_id=self._session_id, timeout=5,
+            )
+            return True
+        except Exception as e:  # noqa: BLE001 — never load-bearing
+            logger.info("cdp: focus emulation unavailable (%s); input events "
+                        "may be dropped on a background tab", e)
+            return False
+
+    async def click_at(self, x: float, y: float, button: str = "left",
+                       click_count: int = 1) -> None:
+        """Click a viewport coordinate via real mouse events.
+
+        The ref-based action layer already holds the element's box, so it
+        clicks the exact point instead of re-querying a selector (which
+        fails for elements that have no stable selector).
+        """
+        await self._session.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x, "y": y, "button": button,
+             "clickCount": click_count},
             session_id=self._session_id, timeout=10,
         )
         await self._session.send(
-            "Input.dispatchKeyEvent",
-            {"type": "keyUp", "key": key, "code": code},
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x, "y": y, "button": button,
+             "clickCount": click_count},
             session_id=self._session_id, timeout=10,
         )
+
+    async def mouse_move(self, x: float, y: float) -> None:
+        """Move the mouse to a viewport coordinate (hover menus).
+
+        Two moves 4px apart: some menus only open after a *movement*, not
+        on a single mousemove landing directly on the target.
+        """
+        for px, py in ((x - 2, y - 2), (x, y)):
+            await self._session.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": px, "y": py, "button": "none"},
+                session_id=self._session_id, timeout=10,
+            )
+
+    async def evaluate_handle(self, expression: str) -> str | None:
+        """Evaluate JS and return the remote ``objectId`` (not a value).
+
+        Needed for CDP methods that take a node handle (DOM.setFileInputFiles).
+        """
+        result = await self._session.send(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": False,
+             "awaitPromise": True},
+            session_id=self._session_id, timeout=30,
+        )
+        if "exceptionDetails" in result:
+            raise Exception(f"JS error: {result['exceptionDetails']['text']}")
+        handle = result.get("result", {})
+        if handle.get("subtype") == "null" or handle.get("type") == "undefined":
+            return None
+        return handle.get("objectId")
+
+    async def set_file_input(self, files: list[str],
+                             object_id: str | None = None,
+                             selector: str = "") -> bool:
+        """Attach local files to an ``<input type=file>`` via CDP.
+
+        JS cannot set ``input.files`` (security), so this is the only path:
+        ``DOM.setFileInputFiles`` takes a node handle. The handle comes from
+        ``evaluate_handle`` when the caller already resolved the element.
+        """
+        if not files:
+            return False
+        params: dict[str, Any] = {"files": list(files)}
+        if object_id:
+            params["objectId"] = object_id
+        elif selector:
+            doc = await self._session.send(
+                "DOM.getDocument", {"depth": 0}, session_id=self._session_id)
+            found = await self._session.send(
+                "DOM.querySelector",
+                {"nodeId": doc["root"]["nodeId"], "selector": selector},
+                session_id=self._session_id)
+            if not found.get("nodeId"):
+                return False
+            params["nodeId"] = found["nodeId"]
+        else:
+            return False
+        await self._session.send(
+            "DOM.setFileInputFiles", params, session_id=self._session_id, timeout=15)
+        return True
 
     # ── Network utilities ─────────────────────────────────────────
 
