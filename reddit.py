@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 from urllib.parse import quote as _quote
+from urllib.parse import urlparse as _urlparse
 
 logger = logging.getLogger("reddit")
 
@@ -120,6 +121,33 @@ async def _cdp_fetch(page, path: str) -> dict | None:
 
 # ── AI summary extraction ───────────────────────────────────────────────────
 
+# Reddit's AI answer lives at /answers/<id>. The old selector
+# `a[href*="/answers/"]` ALSO matched /r/answers/... — a real subreddit whose
+# posts rank for plenty of queries — so the tab visibly jumped to that
+# community, then polled for a streaming element that could never appear.
+# Verified live on `/search/?q=why+does+my+wifi+keep+disconnecting`: the first
+# three matches were /r/answers/comments/..., /r/answers/, /r/answers/comments/...
+# and no /answers/<id> link at all. The selector below anchors on the PATH, so
+# /r/answers/... cannot match.
+_ANSWERS_LINK_SELECTOR = (
+    'a[href^="/answers/"], a[href^="https://www.reddit.com/answers/"], '
+    'a[href^="https://reddit.com/answers/"]')
+_ANSWERS_LINK_JS = f"document.querySelector({json.dumps(_ANSWERS_LINK_SELECTOR)})"
+
+
+def _is_answers_url(url: str) -> bool:
+    """True only for reddit's AI answers page, never for the r/answers subreddit."""
+    try:
+        u = _urlparse(url)
+    except ValueError:
+        return False
+    if u.hostname not in ("www.reddit.com", "reddit.com"):
+        return False
+    return u.path == "/answers" or (
+        u.path.startswith("/answers/")
+        and not u.path.startswith("/answers/comments"))
+
+
 async def _get_ai_summary(page, query: str) -> dict | None:
     """Fetch Reddit's AI-generated answer for *query* via *page*.
 
@@ -151,7 +179,7 @@ async def _get_ai_summary(page, query: str) -> dict | None:
     section_js = (
         "(() => {"
         "  const t = document.body?.innerText || '';"
-        "  const seeMore = !!document.querySelector('a[href*=\"/answers/\"]');"
+        "  const seeMore = !!(" + _ANSWERS_LINK_JS + ");"
         "  const sIdx = t.indexOf('What people are saying');"
         "  if (sIdx < 0) return {ready: false, len: 0, seeMore};"
         "  const endIdx = t.indexOf('\\nPosts\\n', sIdx);"
@@ -191,7 +219,7 @@ async def _get_ai_summary(page, query: str) -> dict | None:
     // 1b first: the /answers/ link must survive even when the inline
     // section never renders (marker absent) — step 2 needs it.
     // 1b — find the answers-page link
-    const seeMore = document.querySelector('a[href*="/answers/"]');
+    const seeMore = document.querySelector(__SEE_MORE__);
     if (seeMore) r['answers_url'] = seeMore.href;
 
     // 1a — extract the "What people are saying" section from innerText
@@ -214,7 +242,7 @@ async def _get_ai_summary(page, query: str) -> dict | None:
 
     return JSON.stringify(r);
 })()
-''')
+'''.replace("__SEE_MORE__", json.dumps(_ANSWERS_LINK_SELECTOR)))
 
     if not extracted:
         return None
@@ -226,6 +254,12 @@ async def _get_ai_summary(page, query: str) -> dict | None:
 
     # --- Step 2: navigate to the full answers page for shadow-root content ---
     answers_url = info.get("answers_url")
+    if answers_url and not _is_answers_url(answers_url):
+        # A page-controlled link that is not reddit's AI answers page is not
+        # something to follow: /r/answers/... used to slip through here and the
+        # tab visibly jumped to that subreddit for nothing.
+        logger.debug("reddit: ignoring non-answers link %s", answers_url)
+        answers_url = ""
     if answers_url:
         try:
             # defense-in-depth: page-controlled URL still passes SSRF gate
@@ -242,31 +276,41 @@ async def _get_ai_summary(page, query: str) -> dict | None:
             prev = 0
             stable = 0
             no_chunk = 0
+            absent = 0
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 chunk = await page.evaluate('''
 (() => {
     const sc = document.querySelector('guides-response-container-streaming');
-    if (!sc || !sc.shadowRoot) return null;
-    const text = sc.shadowRoot.textContent || '';
-    return text.length > 100 ? text : null;
+    if (!sc) return {present: false, len: 0, text: null};
+    const text = (sc.shadowRoot ? sc.shadowRoot.textContent : '') || '';
+    return {present: true, len: text.length, text: text.length > 100 ? text : null};
 })()
 ''')
-                if chunk and isinstance(chunk, str):
+                present = bool(chunk.get("present")) if isinstance(chunk, dict) else False
+                text = chunk.get("text") if isinstance(chunk, dict) else None
+                if present and isinstance(text, str):
                     no_chunk = 0
-                    cur = len(chunk)
+                    cur = chunk.get("len", len(text))
                     if cur == prev:
                         stable += 1
                         if stable >= 6:
-                            full = chunk
+                            full = text
                             break
                     else:
                         prev = cur
                         stable = 0
+                elif not present:
+                    # The element itself is absent: this page is not an AI
+                    # answers page (wrong link, redirect, A/B layout). Bail in
+                    # ~2s instead of sitting here for the full deadline.
+                    absent += 1
+                    if absent >= 4:
+                        logger.debug("reddit: answers page has no streaming element")
+                        break
                 else:
-                    # Fresh /answers/ entities cold-build server-side: the
-                    # first chunk can take ~10s. Give it room; the 20s
-                    # deadline above stays as the backstop.
+                    # Element present but still empty: fresh /answers/ entities
+                    # cold-build server-side (~10s), so give it room.
                     no_chunk += 1
                     if no_chunk >= 20:
                         break
