@@ -1,16 +1,48 @@
 from __future__ import annotations
 
+import asyncio
+import time
 import xml.etree.ElementTree as ET
 from typing import Any
 
 from config import get_http_client
+
+# arXiv's API terms ask for no more than one request every three seconds, and
+# they enforce it: hammering the export API earns `HTTP 429 Rate exceeded.`
+# A 2026-12-13 session reported "arXiv returns 0 results for every query and the
+# API is blocked" — it was this 429, and this module was turning it into
+# "0 results" (see the non-200 branch below). Throttle globally, and when the
+# limit is still hit, say so.
+_MIN_INTERVAL = 3.0
+_RETRY_MAX = 10.0
+_LAST_CALL = 0.0
+# arXiv asks for an identifying UA; ours names the tool and the contact page.
+_UA = "mcp-codesearch/1.0 (+https://github.com/SK-DEV-AI/codesearch)"
+_FAIL_HINT = (" - arXiv rate limits per IP; retry in ~30s, or use papers() / "
+              "search() whose OpenAlex, S2 and CORE lanes cover arXiv content")
+
+
+async def _throttle() -> None:
+    global _LAST_CALL
+    wait = _MIN_INTERVAL - (time.monotonic() - _LAST_CALL)
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _LAST_CALL = time.monotonic()
+
+
+def _retry_after(headers: Any) -> float:
+    try:
+        secs = float(headers.get("retry-after", ""))
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(secs, _RETRY_MAX))
 
 
 async def search_arxiv(query: str, count: int = 3, search_field: str = "all",
                        sort_by: str = "relevance", sort_order: str = "descending",
                        start: int = 0, id_list: str = "",
                        category: str = "", raw_query: str = "",
-                       since: str = "", until: str = "") -> dict:
+                       since: str = "", until: str = "", retries: int = 1) -> dict:
     # arXiv enforces a submission-date window server-side:
     #   submittedDate:[202612010000 TO 202612112359]
     # `since`/`until` are the same ISO vocabulary as the search tool.
@@ -37,10 +69,30 @@ async def search_arxiv(query: str, count: int = 3, search_field: str = "all",
             params = {"search_query": search_q, "start": start,
                 "max_results": min(count, 50), "sortBy": sort_by, "sortOrder": sort_order}
         c = get_http_client()
-        r = await c.get("https://export.arxiv.org/api/query", params=params,
-                        headers={"User-Agent": "mcp-codesearch/1.0"}, timeout=15)
+        # arXiv's 429 is a per-IP cooldown that clears: measured 2026-12-13,
+        # 429 at t+0 and 200 at t+8s on the same URL. So back off geometrically
+        # instead of giving up on the first refusal. `retries` is 1 for the
+        # merged search (do not hold every other lane hostage) and higher for a
+        # direct arxiv() call, where the caller asked for papers specifically.
+        backoff = [5.0, 15.0, 30.0]
+        r = None
+        for attempt in range(retries + 1):
+            await _throttle()
+            r = await c.get("https://export.arxiv.org/api/query", params=params,
+                            headers={"User-Agent": _UA}, timeout=15 + 5 * attempt)
+            if r.status_code != 429:
+                break
+            if attempt >= retries:
+                break
+            await asyncio.sleep(_retry_after(r.headers)
+                                or backoff[min(attempt, len(backoff) - 1)])
         if r.status_code != 200:
-            return {"results": [], "total_available": 0}
+            # Never report an HTTP failure as "no results": that reads as
+            # "arXiv has nothing on this" and sends the caller off to guess.
+            body = (r.text or "").strip().replace("\n", " ")[:120]
+            return {"results": [], "total_available": 0,
+                    "error": f"arxiv: HTTP {r.status_code} {body or r.reason}"
+                             + _FAIL_HINT}
         ns = {"atom": "http://www.w3.org/2005/Atom",
               "arxiv": "http://arxiv.org/schemas/atom"}
         root = ET.fromstring(r.text)
@@ -87,5 +139,9 @@ async def search_arxiv(query: str, count: int = 3, search_field: str = "all",
                 entry_dict["original_chars"] = summary_len
             results.append(entry_dict)
         return {"results": results, "total_available": int(total)}
-    except Exception:
-        return {"results": [], "total_available": 0}
+    except Exception as e:
+        # The bare `except: return 0 results` that used to live here is why a
+        # 429 looked like an empty index. Keep the results parse strict, but
+        # report the failure.
+        return {"results": [], "total_available": 0,
+                "error": (f"arxiv: {type(e).__name__}: {e}"[:200] + _FAIL_HINT)}

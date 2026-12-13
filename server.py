@@ -2053,7 +2053,11 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
                 category=str(arguments.get("category","")),
                 raw_query=str(arguments.get("raw_query","")),
                 since=_arwin.get("since") or "",
-                until=_arwin.get("until") or "")
+                until=_arwin.get("until") or "",
+                # A direct arxiv() call is worth waiting for; the merged search
+                # keeps the default of one retry so it cannot hold every other
+                # lane hostage.
+                retries=3)
             if _arwin.get("since") or _arwin.get("until"):
                 r["date_filter"] = {
                     "since": _arwin.get("since"), "until": _arwin.get("until"),
